@@ -2,7 +2,7 @@
 .env.*
 !.env.example
 .env.txt
-.render_api_key
+.render_api_key*
 .venv/
 __pycache__/
 *.pyc
