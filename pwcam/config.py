@@ -23,6 +23,7 @@ class Settings:
     cooldown_seconds: float = 5.0
     max_file_bytes: int = 20 * 1024 * 1024  # лимит Bot API на скачивание файлов
     skeleton_default: bool = False
+    gore_default: bool = False
 
 
 def load_settings() -> Settings:
@@ -48,6 +49,9 @@ def load_settings() -> Settings:
     skeleton_default = (os.environ.get("PWCAM_SKELETON_DEFAULT") or "").strip().lower() in (
         "1", "true", "yes", "on",
     )
+    gore_default = (os.environ.get("PWCAM_GORE_DEFAULT") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
 
     return Settings(
         token=token,
@@ -58,4 +62,5 @@ def load_settings() -> Settings:
         cooldown_seconds=max(0.0, float(os.environ.get("PWCAM_COOLDOWN", "5"))),
         max_file_bytes=20 * 1024 * 1024,
         skeleton_default=skeleton_default,
+        gore_default=gore_default,
     )

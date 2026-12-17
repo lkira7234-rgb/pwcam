@@ -52,14 +52,15 @@ log = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 
 START_TEXT = (
-    "🔒 <b>PWcam</b> — превращаю видео в кружочек: закрываю лица чёрными квадратами "
-    "и рисую кости (скелет) поверх человека.\n\n"
+    "🔒 <b>PWcam</b> — превращаю видео в кружочек: закрываю лица чёрными квадратами, "
+    "рисую кости (скелет) поверх человека и могу размывать кровь/расчленёнку.\n\n"
     "<b>Как это работает</b>\n"
     "1. Отправь мне видео, кружочек, GIF или видео-файл (до 20 МБ, до 59 секунд).\n"
     "2. Я покажу прогресс — обработку можно отменить кнопкой «Отменить».\n"
-    "3. В конце пришлю готовый кружочек (video note) и короткий отчёт: лица, кости, время, размер.\n\n"
+    "3. В конце пришлю готовый кружочек (video note) и короткий отчёт: лица, кости, кровь, время, размер.\n\n"
     "{bones}\n"
-    "Переключить режим костей: /bones on | /bones off\n\n"
+    "{gore}\n"
+    "Переключить: /bones on | /bones off · /gore on | /gore off\n\n"
     "🔐 Исходник и временные файлы удаляются сразу после обработки.\n\n"
     "<b>В группе</b>\n"
     "Добавь меня в чат и отправь видео <b>ответом на моё сообщение</b> "
@@ -78,10 +79,14 @@ HELP_TEXT = (
     "• <b>Кости:</b> в включённом режиме поверх людей рисуется скелет из 17 точек — "
     "как арматура в 3D-редакторе. Левая сторона голубая, правая оранжевая, корпус светлый. "
     "Кости рисуются до чёрных квадратов, поэтому лицо остаётся полностью закрытым.\n"
+    "• <b>Кровь/расчленёнка:</b> режим <code>/gore on</code> находит красно-бордовые участки "
+    "(кровь, открытые ткани), расширяет их границы и сильно размывает/пикселизует. Если таких "
+    "участков много, размывается весь кадр. Это цветовая эвристика: красная одежда, губы, огонь "
+    "тоже могут попасть под блюр, поэтому режим по умолчанию выключен.\n"
     "• <b>Прогресс и отмена:</b> во время обработки под видео появляется сообщение с этапом "
     "и кнопкой «Отменить». Отменить можно также командой /cancel.\n"
     "• <b>Отчёт:</b> после отправки кружочка пришлю, сколько лиц и людей было в кадре, "
-    "сколько кадров с костями, итоговый размер и время обработки.\n"
+    "сколько кадров с костями и с кровью, итоговый размер и время обработки.\n"
     "• <b>Группы:</b> отправь видео ответом на сообщение бота или упомяни @{username} "
     "в подписи. Если бот не видит видео в группе — выключи privacy mode в @BotFather "
     "(/setprivacy → Disable).\n"
@@ -91,7 +96,8 @@ HELP_TEXT = (
     "• <b>Приватность:</b> файлы хранятся только во временной папке на время обработки "
     "и удаляются сразу после отправки кружочка.\n\n"
     "{bones}\n"
-    "Команды: /start, /help, /bones on|off, /cancel"
+    "{gore}\n"
+    "Команды: /start, /help, /bones on|off, /gore on|off, /cancel"
 )
 
 ERROR_TOO_BIG = (
@@ -109,6 +115,7 @@ ERROR_CANCEL_NONE = "Сейчас нечего отменять."
 
 CANCEL_CALLBACK_PREFIX = "pwcam:cancel:"
 BONES_CALLBACK_PREFIX = "pwcam:bones:"
+GORE_CALLBACK_PREFIX = "pwcam:gore:"
 EMPTY_MARKUP = InlineKeyboardMarkup(inline_keyboard=[])
 
 
@@ -118,6 +125,7 @@ class _Job:
     owner_id: Optional[int]
     chat_id: int
     skeleton: bool
+    gore: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
     status: Optional[Message] = None
     active: bool = True
@@ -133,6 +141,12 @@ def _bones_state(enabled: bool) -> str:
     if enabled:
         return "🦴 Рендер костей сейчас: <b>включён</b>."
     return "🦴 Рендер костей сейчас: <b>выключен</b>."
+
+
+def _gore_state(enabled: bool) -> str:
+    if enabled:
+        return "🩸 Блюр крови/расчленёнки сейчас: <b>включён</b>."
+    return "🩸 Блюр крови/расчленёнки сейчас: <b>выключен</b>."
 
 
 def _cancel_markup(job_id: str) -> InlineKeyboardMarkup:
@@ -156,6 +170,7 @@ def _render_progress(
     detail: str,
     elapsed: float,
     skeleton_enabled: bool,
+    gore_enabled: bool = False,
 ) -> str:
     pct = max(0, min(100, int(pct)))
     filled = int(round(pct / 10.0))
@@ -166,9 +181,10 @@ def _render_progress(
     ]
     if detail:
         lines.append(f"<i>{html.escape(detail)}</i>")
-    lines.append(
-        f"⏱ {elapsed:.0f} с · 🦴 кости {'вкл' if skeleton_enabled else 'выкл'}"
-    )
+    modes = f"🦴 кости {'вкл' if skeleton_enabled else 'выкл'}"
+    if gore_enabled:
+        modes += " · 🩸 кровь вкл"
+    lines.append(f"⏱ {elapsed:.0f} с · {modes}")
     return "\n".join(lines)
 
 
@@ -192,6 +208,21 @@ def _render_report(result: ProcessingResult, total_elapsed: float) -> str:
             lines.append("🦴 Кости: человек в кадре не найден")
     else:
         lines.append("🦴 Кости: выключены (включить: /bones on)")
+    if result.gore_requested:
+        if not result.gore_ok:
+            lines.append("🩸 Кровь/расчленёнка: недоступно")
+        elif result.gore_frames:
+            line = (
+                f"🩸 Кровь/расчленёнка: скрыто кадров <b>{result.gore_frames}</b>"
+                f"/{result.frames} · областей до <b>{result.gore_regions_max}</b>"
+            )
+            if result.gore_full_frames:
+                line += f" · полностью размыто: {result.gore_full_frames}"
+            lines.append(line)
+        else:
+            lines.append("🩸 Кровь/расчленёнка: не найдено")
+    else:
+        lines.append("🩸 Кровь/расчленёнка: выключено (включить: /gore on)")
     lines.append(
         f"🛠 Обработка: <b>{result.elapsed:.1f} с</b> · всего: {total_elapsed:.1f} с"
     )
@@ -223,9 +254,13 @@ def create_router(settings: Settings) -> Router:
     jobs: dict[str, _Job] = {}
     active_jobs: dict[int, _Job] = {}
     skeleton_prefs: dict[int, bool] = {}
+    gore_prefs: dict[int, bool] = {}
 
     def _bones_enabled(chat_id: int) -> bool:
         return bool(skeleton_prefs.get(chat_id, settings.skeleton_default))
+
+    def _gore_enabled(chat_id: int) -> bool:
+        return bool(gore_prefs.get(chat_id, settings.gore_default))
 
     def _is_addressed_to_bot(message: Message, bot_user) -> bool:
         if message.chat.type == ChatType.PRIVATE:
@@ -267,7 +302,7 @@ def create_router(settings: Settings) -> Router:
         job.last_edit = now
         label = _STAGE_LABELS.get(stage, "Обрабатываю видео")
         pct = int(round(max(0.0, min(1.0, value)) * 100))
-        text = _render_progress(label, pct, detail, now - job.started_at, job.skeleton)
+        text = _render_progress(label, pct, detail, now - job.started_at, job.skeleton, job.gore)
         try:
             await job.status.edit_text(text, reply_markup=_cancel_markup(job.id))
         except TelegramAPIError:
@@ -287,7 +322,10 @@ def create_router(settings: Settings) -> Router:
     # ------------------------------------------------------------------ /start
     @router.message(CommandStart())
     async def cmd_start(message: Message) -> None:
-        text = START_TEXT.format(bones=_bones_state(_bones_enabled(message.chat.id)))
+        text = START_TEXT.format(
+            bones=_bones_state(_bones_enabled(message.chat.id)),
+            gore=_gore_state(_gore_enabled(message.chat.id)),
+        )
         await message.answer(text, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
     # ------------------------------------------------------------------- /help
@@ -297,6 +335,7 @@ def create_router(settings: Settings) -> Router:
         text = HELP_TEXT.format(
             username=me.username or "bot",
             bones=_bones_state(_bones_enabled(message.chat.id)),
+            gore=_gore_state(_gore_enabled(message.chat.id)),
         )
         await message.answer(
             text,
@@ -306,7 +345,11 @@ def create_router(settings: Settings) -> Router:
                     [
                         InlineKeyboardButton(text="🦴 Кости: вкл", callback_data=f"{BONES_CALLBACK_PREFIX}on"),
                         InlineKeyboardButton(text="🦴 Кости: выкл", callback_data=f"{BONES_CALLBACK_PREFIX}off"),
-                    ]
+                    ],
+                    [
+                        InlineKeyboardButton(text="🩸 Кровь: вкл", callback_data=f"{GORE_CALLBACK_PREFIX}on"),
+                        InlineKeyboardButton(text="🩸 Кровь: выкл", callback_data=f"{GORE_CALLBACK_PREFIX}off"),
+                    ],
                 ]
             ),
         )
@@ -352,7 +395,11 @@ def create_router(settings: Settings) -> Router:
                             [
                                 InlineKeyboardButton(text="🦴 Кости: вкл", callback_data=f"{BONES_CALLBACK_PREFIX}on"),
                                 InlineKeyboardButton(text="🦴 Кости: выкл", callback_data=f"{BONES_CALLBACK_PREFIX}off"),
-                            ]
+                            ],
+                            [
+                                InlineKeyboardButton(text="🩸 Кровь: вкл", callback_data=f"{GORE_CALLBACK_PREFIX}on"),
+                                InlineKeyboardButton(text="🩸 Кровь: выкл", callback_data=f"{GORE_CALLBACK_PREFIX}off"),
+                            ],
                         ]
                     )
                 )
@@ -361,6 +408,62 @@ def create_router(settings: Settings) -> Router:
         else:
             skeleton_prefs[callback.from_user.id] = enabled
         text = "🦴 Рендер костей включён." if enabled else "🦴 Рендер костей выключен."
+        await callback.answer(text)
+
+    # ------------------------------------------------------------------- /gore
+    @router.message(Command("gore", "blood"))
+    async def cmd_gore(message: Message) -> None:
+        parts = (message.text or "").split(maxsplit=1)
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        chat_id = message.chat.id
+        if not arg:
+            await message.reply(
+                f"{_gore_state(_gore_enabled(chat_id))}\n"
+                "Переключить: <code>/gore on</code> или <code>/gore off</code>"
+            )
+            return
+        if arg in ("on", "вкл", "1", "true", "yes", "да"):
+            gore_prefs[chat_id] = True
+            await message.reply(
+                "🩸 Блюр крови/расчленёнки <b>включён</b>. Найду красно-бордовые участки "
+                "и сильно размою их; при большой площади размою весь кадр."
+            )
+            return
+        if arg in ("off", "выкл", "0", "false", "no", "нет"):
+            gore_prefs[chat_id] = False
+            await message.reply("🩸 Блюр крови/расчленёнки <b>выключен</b>.")
+            return
+        await message.reply("Не понял команду. Используй: <code>/gore on</code> или <code>/gore off</code>")
+
+    @router.callback_query(F.data.startswith(GORE_CALLBACK_PREFIX))
+    async def handle_gore_callback(callback: CallbackQuery) -> None:
+        action = (callback.data or "")[len(GORE_CALLBACK_PREFIX):]
+        if action not in ("on", "off"):
+            await callback.answer()
+            return
+        enabled = action == "on"
+        if isinstance(callback.message, Message):
+            gore_prefs[callback.message.chat.id] = enabled
+            try:
+                await callback.message.edit_reply_markup(
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [
+                                InlineKeyboardButton(text="🦴 Кости: вкл", callback_data=f"{BONES_CALLBACK_PREFIX}on"),
+                                InlineKeyboardButton(text="🦴 Кости: выкл", callback_data=f"{BONES_CALLBACK_PREFIX}off"),
+                            ],
+                            [
+                                InlineKeyboardButton(text="🩸 Кровь: вкл", callback_data=f"{GORE_CALLBACK_PREFIX}on"),
+                                InlineKeyboardButton(text="🩸 Кровь: выкл", callback_data=f"{GORE_CALLBACK_PREFIX}off"),
+                            ],
+                        ]
+                    )
+                )
+            except TelegramAPIError:
+                pass
+        else:
+            gore_prefs[callback.from_user.id] = enabled
+        text = "🩸 Блюр крови включён." if enabled else "🩸 Блюр крови выключен."
         await callback.answer(text)
 
     # ----------------------------------------------------------------- /cancel
@@ -440,15 +543,17 @@ def create_router(settings: Settings) -> Router:
         try:
             workdir = make_workdir(settings.temp_dir)
             bones = _bones_enabled(message.chat.id)
+            gore = _gore_enabled(message.chat.id)
             job_id = secrets.token_hex(5)
             job = _Job(
                 id=job_id,
                 owner_id=message.from_user.id if message.from_user else None,
                 chat_id=message.chat.id,
                 skeleton=bones,
+                gore=gore,
             )
             initial = _render_progress(
-                "Обрабатываю видео", 0, "Скачиваю видео из Telegram", 0.0, bones
+                "Обрабатываю видео", 0, "Скачиваю видео из Telegram", 0.0, bones, gore
             )
             status = await message.reply(initial, reply_markup=_cancel_markup(job_id))
             job.status = status
@@ -508,6 +613,7 @@ def create_router(settings: Settings) -> Router:
                         model_path=settings.model_path,
                         pose_model_path=settings.pose_model_path,
                         with_skeleton=bones,
+                        with_gore=gore,
                         progress=progress_cb,
                         cancel=job.cancel_event,
                     )

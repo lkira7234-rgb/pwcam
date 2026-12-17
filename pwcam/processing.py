@@ -29,6 +29,7 @@ from typing import Callable, Optional
 import cv2
 
 from .face_tracker import FaceTracker, create_backend
+from .gore_blur import GoreBlur, blur_regions
 from .pose_tracker import PoseEstimator, PoseTracker, draw_skeleton
 
 log = logging.getLogger(__name__)
@@ -64,6 +65,11 @@ class ProcessingResult:
     skeleton_error: Optional[str] = None
     persons_max: int = 0
     skeleton_frames: int = 0
+    gore_requested: bool = False
+    gore_ok: bool = False
+    gore_frames: int = 0
+    gore_regions_max: int = 0
+    gore_full_frames: int = 0
     output_bytes: int = 0
     crf: int = 0
     elapsed: float = 0.0
@@ -356,6 +362,7 @@ def process_video(
     model_path: Optional[Path] = None,
     pose_model_path: Optional[Path] = None,
     with_skeleton: bool = False,
+    with_gore: bool = False,
     progress: Optional[ProgressCallback] = None,
     cancel: Optional[threading.Event] = None,
 ) -> ProcessingResult:
@@ -384,7 +391,11 @@ def process_video(
     faces_max = 0
     skeleton_frames = 0
     persons_max = 0
+    gore_frames = 0
+    gore_regions_max = 0
+    gore_full_frames = 0
     pose_tracker: Optional[PoseTracker] = None
+    gore_blurrer: Optional[GoreBlur] = GoreBlur() if with_gore else None
     skeleton_ok = False
     skeleton_error: Optional[str] = None
     analyze_span = 0.80
@@ -433,19 +444,30 @@ def process_video(
             frame = _rotate_frame(frame, info.rotation)
             height, width = frame.shape[:2]
 
-            # Лица ищем на чистом кадре, до отрисовки скелета.
+            # Лица и позы ищем на чистом кадре, до отрисовки скелета и блюра.
             face_boxes = tracker.update(frame, frames)
             if face_boxes:
                 faces_max = max(faces_max, len(face_boxes))
 
-            # Сначала кости, потом чёрные квадраты: лица должны остаться полностью закрытыми.
+            skeletons = []
             if pose_tracker is not None:
                 skeletons = pose_tracker.update(frame, frames)
                 if skeletons:
                     skeleton_frames += 1
                     persons_max = max(persons_max, len(skeletons))
-                    for kp in skeletons:
-                        draw_skeleton(frame, kp)
+
+            # Кровь/гор: размываем найденные участки (или весь кадр при большой площади).
+            if gore_blurrer is not None:
+                gore_boxes, gore_full = gore_blurrer.update(frame, frames)
+                if gore_boxes:
+                    gore_frames += 1
+                    if gore_full:
+                        gore_full_frames += 1
+                    blur_regions(frame, gore_boxes, full_frame=gore_full)
+
+            # Скелет поверх блюра — кости остаются чёткими; лица закрываем последними.
+            for kp in skeletons:
+                draw_skeleton(frame, kp)
 
             for x, y, bw, bh in face_boxes:
                 x1, y1 = max(0, int(math.floor(x))), max(0, int(math.floor(y)))
@@ -497,6 +519,8 @@ def process_video(
     duration = min(frames / fps, MAX_DURATION)
     if pose_tracker is not None:
         persons_max = max(persons_max, pose_tracker.max_persons)
+    if gore_blurrer is not None:
+        gore_regions_max = max(gore_regions_max, gore_blurrer.max_regions)
 
     _emit_progress(progress, "encode", analyze_span + 0.02, "Собираю кружочек")
     try:
@@ -526,14 +550,20 @@ def process_video(
         skeleton_error=skeleton_error,
         persons_max=persons_max,
         skeleton_frames=skeleton_frames,
+        gore_requested=bool(with_gore),
+        gore_ok=bool(with_gore),
+        gore_frames=gore_frames,
+        gore_regions_max=gore_regions_max,
+        gore_full_frames=gore_full_frames,
         output_bytes=output_bytes,
         crf=crf,
         elapsed=time.monotonic() - started,
     )
     log.info(
-        "Готово: %.1f с, кадров %d, лиц до %d, кости=%s (людей до %d), %.2f МБ, crf=%d",
+        "Готово: %.1f с, кадров %d, лиц до %d, кости=%s (людей до %d), кровь=%s (кадров %d), %.2f МБ, crf=%d",
         duration, frames, faces_max, "вкл" if skeleton_ok else "выкл",
-        persons_max, output_bytes / 1024 / 1024, crf,
+        persons_max, "вкл" if with_gore else "выкл", gore_frames,
+        output_bytes / 1024 / 1024, crf,
     )
     return result
 
