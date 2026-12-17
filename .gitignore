@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.env.txt
+.venv/
+__pycache__/
+*.pyc
+*.part
+tools/ffmpeg/
+tests/_out/

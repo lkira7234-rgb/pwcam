@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: pwcam
+    runtime: docker
+    plan: free
+    region: frankfurt
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: PWCAM_MAX_CONCURRENT
+        value: "1"
+      - key: PWCAM_COOLDOWN
+        value: "8"
+      - key: PYTHONUNBUFFERED
+        value: "1"

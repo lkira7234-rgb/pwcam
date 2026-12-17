@@ -1,0 +1,13 @@
+.git
+.gitignore
+.venv
+.env
+.env.*
+!.env.example
+__pycache__
+*.pyc
+*.pyo
+*.part
+tools/ffmpeg
+tests
+README.md
