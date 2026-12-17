@@ -104,7 +104,7 @@ Telegram **не передаёт ботам видео, записанные и�
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/lkira7234-rgb/pwcam)
 
-Репозиторий: <https://github.com/lkira7234-rgb/pwcam>. Кнопка выше открывает Blueprint в Render; останется вставить `BOT_TOKEN` в поле переменной.
+Репозиторий: <https://github.com/lkira7234-rgb/pwcam>. Сервис уже задеплоен и работает: <https://pwcam.onrender.com> (health: `/`). Кнопка выше открывает Blueprint в Render; останется вставить `BOT_TOKEN` в поле переменной.
 
 Для хостинга бот умеет работать через webhook: `python -m pwcam.web`. Telegram присылает update на `POST /webhook`, сервер сразу отвечает `200`, а видео обрабатывается в фоне — таймауты Telegram не мешают.
 
