@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import logging
 import shutil
@@ -326,6 +327,14 @@ def create_router(settings: Settings) -> Router:
 # --------------------------------------------------------------------------- #
 
 async def main() -> None:
+    parser = argparse.ArgumentParser(description="PWcam: локальный long polling")
+    parser.add_argument(
+        "--take-over",
+        action="store_true",
+        help="снять активный webhook (остановит хостинг) и запустить локальный polling",
+    )
+    args = parser.parse_args()
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -352,7 +361,19 @@ async def main() -> None:
 
     try:
         me = await bot.me()
-        await bot.delete_webhook(drop_pending_updates=True)
+        if args.take_over:
+            await bot.delete_webhook(drop_pending_updates=True)
+        else:
+            info = await bot.get_webhook_info()
+            if info.url:
+                log.error(
+                    "У бота уже установлен webhook: %s. Похоже, PWcam работает на хостинге, "
+                    "поэтому локальный запуск остановлен, чтобы его не отключить. "
+                    "Если нужен локальный polling вместо хостинга, запусти: "
+                    "python -m pwcam.bot --take-over",
+                    info.url,
+                )
+                raise SystemExit(1)
         log.info("PWcam запущен: @%s", me.username)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     except TelegramUnauthorizedError as exc:
