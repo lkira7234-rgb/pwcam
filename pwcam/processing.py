@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +29,7 @@ from typing import Callable, Optional
 import cv2
 
 from .face_tracker import FaceTracker, create_backend
+from .pose_tracker import PoseEstimator, PoseTracker, draw_skeleton
 
 log = logging.getLogger(__name__)
 
@@ -36,10 +38,55 @@ MAX_DURATION = 59.0  # у video note лимит 60 секунд, берём с �
 MAX_OUTPUT_BYTES = 12 * 1024 * 1024  # держим файл небольшим, чтобы кружок точно отправился
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_MODEL_PATH = BASE_DIR / "models" / "face_detection_yunet_2023mar.onnx"
+DEFAULT_POSE_MODEL_PATH = BASE_DIR / "models" / "yolov8n-pose-320.onnx"
+POSE_MODEL_MIN_BYTES = 1_000_000
+TARGET_PERSON_FPS = 4.0  # сколько раз в секунду запускать тяжёлую модель позы
 
 
 class ProcessingError(Exception):
     """Ошибка, текст которой можно показать пользователю."""
+
+
+class ProcessingCancelled(Exception):
+    """Обработка отменена пользователем."""
+
+
+@dataclass
+class ProcessingResult:
+    """Итог обработки — из него бот собирает отчёт пользователю."""
+
+    duration: float
+    frames: int
+    fps: float
+    faces_max: int = 0
+    skeleton_requested: bool = False
+    skeleton_ok: bool = False
+    skeleton_error: Optional[str] = None
+    persons_max: int = 0
+    skeleton_frames: int = 0
+    output_bytes: int = 0
+    crf: int = 0
+    elapsed: float = 0.0
+
+
+# progress(stage, value, detail): stage = "analyze" | "encode", value 0..1
+ProgressCallback = Callable[[str, float, str], None]
+
+
+def _emit_progress(
+    progress: Optional[ProgressCallback], stage: str, value: float, detail: str = ""
+) -> None:
+    if progress is None:
+        return
+    try:
+        progress(stage, max(0.0, min(1.0, float(value))), detail)
+    except Exception:  # noqa: BLE001 — прогресс не должен ломать обработку
+        log.debug("progress callback failed", exc_info=True)
+
+
+def _raise_if_cancelled(cancel: Optional[threading.Event]) -> None:
+    if cancel is not None and cancel.is_set():
+        raise ProcessingCancelled()
 
 
 # --------------------------------------------------------------------------- #
@@ -197,6 +244,10 @@ YUNET_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/"
     "face_detection_yunet/face_detection_yunet_2023mar.onnx"
 )
+POSE_MODEL_URL = (
+    "https://raw.githubusercontent.com/lkira7234-rgb/pwcam/main/"
+    "models/yolov8n-pose-320.onnx"
+)
 
 
 def ensure_model(model_path: Optional[Path] = None, *, timeout: float = 30.0, force: bool = False) -> Optional[Path]:
@@ -232,6 +283,39 @@ def ensure_model(model_path: Optional[Path] = None, *, timeout: float = 30.0, fo
         return path if _valid(path) else None
 
 
+def ensure_pose_model(
+    model_path: Optional[Path] = None, *, timeout: float = 120.0, force: bool = False
+) -> Optional[Path]:
+    """Возвращает путь к модели позы YOLOv8n-pose (скачивает при необходимости)."""
+    import urllib.request
+
+    path = Path(model_path) if model_path else DEFAULT_POSE_MODEL_PATH
+
+    def _valid(p: Path) -> bool:
+        try:
+            return p.is_file() and p.stat().st_size > POSE_MODEL_MIN_BYTES
+        except OSError:
+            return False
+
+    if not force and _valid(path):
+        return path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(POSE_MODEL_URL, headers={"User-Agent": "PWcam"})
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            data = response.read()
+        if len(data) <= POSE_MODEL_MIN_BYTES:
+            raise ValueError("получен слишком маленький файл модели")
+        tmp = path.with_suffix(path.suffix + ".part")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+        log.info("Модель позы скачана: %s (%d МБ)", path, len(data) // 1024 // 1024)
+        return path
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Не удалось скачать модель позы (%s): %s", path, exc)
+        return path if _valid(path) else None
+
+
 def _build_tracker(model_path: Optional[Path]) -> FaceTracker:
     model = Path(model_path) if model_path else DEFAULT_MODEL_PATH
     if not model.is_file():
@@ -246,19 +330,48 @@ def _build_tracker(model_path: Optional[Path]) -> FaceTracker:
     return FaceTracker(backend, detect_every=detect_every)
 
 
+def _build_pose_tracker(
+    model_path: Optional[Path], fps: float, cancel: Optional[threading.Event]
+) -> PoseTracker:
+    path = Path(model_path) if model_path else DEFAULT_POSE_MODEL_PATH
+    _raise_if_cancelled(cancel)
+    try:
+        need_download = not path.is_file() or path.stat().st_size <= POSE_MODEL_MIN_BYTES
+    except OSError:
+        need_download = True
+    if need_download:
+        path = ensure_pose_model(path) or path
+    _raise_if_cancelled(cancel)
+    input_size = 640 if "640" in path.stem else 320
+    estimator = PoseEstimator(path, input_size=input_size)
+    detect_every = max(1, int(round(fps / TARGET_PERSON_FPS)))
+    return PoseTracker(estimator, detect_every=detect_every)
+
+
 def process_video(
     src: str | Path,
     dst: str | Path,
     workdir: str | Path,
     *,
     model_path: Optional[Path] = None,
-    progress: Optional[Callable[[float], None]] = None,
-) -> float:
-    """Обрабатывает видео и пишет готовый кружок в ``dst``. Возвращает длительность, сек."""
+    pose_model_path: Optional[Path] = None,
+    with_skeleton: bool = False,
+    progress: Optional[ProgressCallback] = None,
+    cancel: Optional[threading.Event] = None,
+) -> ProcessingResult:
+    """Обрабатывает видео и пишет готовый кружок в ``dst``.
+
+    progress(stage, value, detail) вызывается по мере работы; ``cancel`` —
+    threading.Event, установка которого прерывает обработку (ProcessingCancelled).
+    """
+    started = time.monotonic()
     src, dst, workdir = str(src), str(dst), Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
+    _raise_if_cancelled(cancel)
 
     info = probe_video(src)
+    _emit_progress(progress, "analyze", 0.0, "Проверяю видео")
+    _raise_if_cancelled(cancel)
     tracker = _build_tracker(model_path)
 
     cap = cv2.VideoCapture(src)
@@ -268,6 +381,14 @@ def process_video(
     proc_path = workdir / "processed.mp4"
     writer = None
     frames = 0
+    faces_max = 0
+    skeleton_frames = 0
+    persons_max = 0
+    pose_tracker: Optional[PoseTracker] = None
+    skeleton_ok = False
+    skeleton_error: Optional[str] = None
+    analyze_span = 0.80
+    failed = False
     try:
         # OpenCV умеет сам применять поворот из метаданных — отключаем, чтобы не повернуть дважды.
         try:
@@ -281,6 +402,17 @@ def process_video(
         fps = min(max(fps, 1.0), 120.0)
         max_frames = max(1, int(MAX_DURATION * fps))
 
+        if with_skeleton:
+            try:
+                pose_tracker = _build_pose_tracker(pose_model_path, fps, cancel)
+                skeleton_ok = True
+            except ProcessingCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Рендер костей недоступен: %s", exc)
+                skeleton_error = str(exc) or "модель позы недоступна"
+                pose_tracker = None
+
         writer = cv2.VideoWriter(
             str(proc_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (OUTPUT_SIZE, OUTPUT_SIZE)
         )
@@ -293,6 +425,7 @@ def process_video(
 
         last_report = 0.0
         while frames < max_frames:
+            _raise_if_cancelled(cancel)
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
@@ -300,7 +433,21 @@ def process_video(
             frame = _rotate_frame(frame, info.rotation)
             height, width = frame.shape[:2]
 
-            for x, y, bw, bh in tracker.update(frame, frames):
+            # Лица ищем на чистом кадре, до отрисовки скелета.
+            face_boxes = tracker.update(frame, frames)
+            if face_boxes:
+                faces_max = max(faces_max, len(face_boxes))
+
+            # Сначала кости, потом чёрные квадраты: лица должны остаться полностью закрытыми.
+            if pose_tracker is not None:
+                skeletons = pose_tracker.update(frame, frames)
+                if skeletons:
+                    skeleton_frames += 1
+                    persons_max = max(persons_max, len(skeletons))
+                    for kp in skeletons:
+                        draw_skeleton(frame, kp)
+
+            for x, y, bw, bh in face_boxes:
                 x1, y1 = max(0, int(math.floor(x))), max(0, int(math.floor(y)))
                 x2, y2 = min(width, int(math.ceil(x + bw))), min(height, int(math.ceil(y + bh)))
                 if x2 > x1 and y2 > y1:
@@ -317,37 +464,78 @@ def process_video(
             writer.write(crop)
             frames += 1
 
-            if progress is not None and frames % 15 == 0:
-                now = time.monotonic()
-                if now - last_report >= 1.0:
-                    last_report = now
-                    try:
-                        progress(min(0.95, frames / total_frames))
-                    except Exception:  # noqa: BLE001 — прогресс не должен ломать обработку
-                        log.debug("progress callback failed", exc_info=True)
+            now = time.monotonic()
+            if now - last_report >= 0.7 or frames == total_frames:
+                last_report = now
+                frac = analyze_span * min(1.0, frames / total_frames)
+                _emit_progress(progress, "analyze", frac, f"Кадр {frames} из {total_frames}")
+    except BaseException:
+        failed = True
+        raise
     finally:
         cap.release()
         if writer is not None:
             writer.release()
+        if failed:
+            # Удаляем после release(): на Windows открытый VideoWriter не даёт удалить файл.
+            try:
+                proc_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
-    if frames == 0:
-        raise ProcessingError("Не удалось прочитать ни одного кадра.")
+    try:
+        _raise_if_cancelled(cancel)
+        if frames == 0:
+            raise ProcessingError("Не удалось прочитать ни одного кадра.")
+    except BaseException:
+        try:
+            proc_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
     duration = min(frames / fps, MAX_DURATION)
+    if pose_tracker is not None:
+        persons_max = max(persons_max, pose_tracker.max_persons)
+
+    _emit_progress(progress, "encode", analyze_span + 0.02, "Собираю кружочек")
     try:
-        _encode_video_note(proc_path, dst, src, info, fps, duration)
+        crf, output_bytes = _encode_video_note(
+            proc_path, dst, src, info, fps, duration, cancel=cancel
+        )
+    except BaseException:
+        try:
+            Path(dst).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     finally:
         try:
             proc_path.unlink(missing_ok=True)
         except OSError:
             pass
 
-    if progress is not None:
-        try:
-            progress(1.0)
-        except Exception:  # noqa: BLE001
-            pass
-    return duration
+    _emit_progress(progress, "encode", 1.0, "Готово")
+    result = ProcessingResult(
+        duration=duration,
+        frames=frames,
+        fps=fps,
+        faces_max=faces_max,
+        skeleton_requested=bool(with_skeleton),
+        skeleton_ok=skeleton_ok,
+        skeleton_error=skeleton_error,
+        persons_max=persons_max,
+        skeleton_frames=skeleton_frames,
+        output_bytes=output_bytes,
+        crf=crf,
+        elapsed=time.monotonic() - started,
+    )
+    log.info(
+        "Готово: %.1f с, кадров %d, лиц до %d, кости=%s (людей до %d), %.2f МБ, crf=%d",
+        duration, frames, faces_max, "вкл" if skeleton_ok else "выкл",
+        persons_max, output_bytes / 1024 / 1024, crf,
+    )
+    return result
 
 
 def _encode_video_note(
@@ -357,11 +545,17 @@ def _encode_video_note(
     info: VideoInfo,
     fps: float,
     duration: float,
-) -> None:
+    *,
+    cancel: Optional[threading.Event] = None,
+) -> tuple[int, int]:
+    """Кодирует готовый MP4; возвращает (использованный CRF, размер в байтах)."""
     ffmpeg = _find_binary("ffmpeg")
     out_fps = min(fps, 30.0)
+    last_crf = 0
+    last_size = 0
 
     for crf in (26, 30, 34, 38):
+        _raise_if_cancelled(cancel)
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(processed)]
         if info.has_audio:
             cmd += ["-i", original]
@@ -388,19 +582,47 @@ def _encode_video_note(
         ]
 
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+        except OSError as exc:
             raise ProcessingError("Не удалось закодировать видео.") from exc
+
+        deadline = time.monotonic() + 600.0
+        stderr = ""
+        while True:
+            if cancel is not None and cancel.is_set():
+                proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise ProcessingCancelled()
+            if time.monotonic() > deadline:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise ProcessingError("Не удалось закодировать видео.")
+            try:
+                _stdout, stderr = proc.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+
         if proc.returncode != 0:
-            log.error("ffmpeg завершился с ошибкой: %s", (proc.stderr or "")[-3000:])
+            log.error("ffmpeg завершился с ошибкой: %s", (stderr or "")[-3000:])
             raise ProcessingError("Не удалось закодировать видео.")
 
-        size = Path(dst).stat().st_size
-        log.info("Кружок закодирован: crf=%s, %.1f МБ, %.1f сек", crf, size / 1024 / 1024, duration)
-        if size <= MAX_OUTPUT_BYTES:
-            return
+        last_crf = crf
+        last_size = Path(dst).stat().st_size
+        log.info("Кружок закодирован: crf=%s, %.1f МБ, %.1f сек", crf, last_size / 1024 / 1024, duration)
+        if last_size <= MAX_OUTPUT_BYTES:
+            return crf, last_size
 
     log.warning("Файл всё ещё больше %d МБ после сжатия", MAX_OUTPUT_BYTES // 1024 // 1024)
+    return last_crf, last_size
 
 
 # --------------------------------------------------------------------------- #

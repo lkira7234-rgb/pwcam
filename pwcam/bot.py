@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
 import logging
+import secrets
 import shutil
+import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -16,6 +20,7 @@ from aiogram.enums import ChatAction, ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
+    CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -24,14 +29,18 @@ from aiogram.types import (
     InputTextMessageContent,
     LinkPreviewOptions,
     Message,
+    ReplyParameters,
 )
 
 from .config import Settings, load_settings
 from .processing import (
     OUTPUT_SIZE,
+    ProcessingCancelled,
     ProcessingError,
+    ProcessingResult,
     cleanup_stale_dirs,
     ensure_model,
+    ensure_pose_model,
     make_workdir,
     process_video,
 )
@@ -43,12 +52,14 @@ log = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 
 START_TEXT = (
-    "🔒 <b>PWcam</b> — превращаю видео в кружочек и закрываю лица чёрными квадратами.\n\n"
+    "🔒 <b>PWcam</b> — превращаю видео в кружочек: закрываю лица чёрными квадратами "
+    "и рисую кости (скелет) поверх человека.\n\n"
     "<b>Как это работает</b>\n"
     "1. Отправь мне видео, кружочек, GIF или видео-файл (до 20 МБ, до 59 секунд).\n"
-    "2. Я найду все лица, закрою их чёрными квадратами и верну готовый кружочек — "
-    "настоящий video note.\n"
-    "3. Пересылай кружочек друзьям.\n\n"
+    "2. Я покажу прогресс — обработку можно отменить кнопкой «Отменить».\n"
+    "3. В конце пришлю готовый кружочек (video note) и короткий отчёт: лица, кости, время, размер.\n\n"
+    "{bones}\n"
+    "Переключить режим костей: /bones on | /bones off\n\n"
     "🔐 Исходник и временные файлы удаляются сразу после обработки.\n\n"
     "<b>В группе</b>\n"
     "Добавь меня в чат и отправь видео <b>ответом на моё сообщение</b> "
@@ -62,8 +73,15 @@ HELP_TEXT = (
     "с видео (mp4/mov/webm). Ограничения Telegram для ботов: до 20 МБ и до 59 секунд — "
     "более длинное видео я обрежу до 59 секунд.\n"
     "• <b>Что получишь:</b> квадратный кружочек 1:1 (H.264, со звуком), который Telegram "
-    "показывает как video note. Все лица на видео закрываются чёрными квадратами; "
-    "квадраты следят за движениями головы и работают сразу для нескольких лиц.\n"
+    "показывает как video note. Все лица закрываются чёрными квадратами и отслеживаются "
+    "при движении головы.\n"
+    "• <b>Кости:</b> в включённом режиме поверх людей рисуется скелет из 17 точек — "
+    "как арматура в 3D-редакторе. Левая сторона голубая, правая оранжевая, корпус светлый. "
+    "Кости рисуются до чёрных квадратов, поэтому лицо остаётся полностью закрытым.\n"
+    "• <b>Прогресс и отмена:</b> во время обработки под видео появляется сообщение с этапом "
+    "и кнопкой «Отменить». Отменить можно также командой /cancel.\n"
+    "• <b>Отчёт:</b> после отправки кружочка пришлю, сколько лиц и людей было в кадре, "
+    "сколько кадров с костями, итоговый размер и время обработки.\n"
     "• <b>Группы:</b> отправь видео ответом на сообщение бота или упомяни @{username} "
     "в подписи. Если бот не видит видео в группе — выключи privacy mode в @BotFather "
     "(/setprivacy → Disable).\n"
@@ -72,7 +90,8 @@ HELP_TEXT = (
     "записанные прямо из инлайн-строки, поэтому сама обработка происходит в чате со мной.\n"
     "• <b>Приватность:</b> файлы хранятся только во временной папке на время обработки "
     "и удаляются сразу после отправки кружочка.\n\n"
-    "Команды: /start, /help"
+    "{bones}\n"
+    "Команды: /start, /help, /bones on|off, /cancel"
 )
 
 ERROR_TOO_BIG = (
@@ -85,6 +104,98 @@ ERROR_NO_FFMPEG = (
     "⚠️ Обработка видео временно недоступна: на сервере не установлен ffmpeg. "
     "Сообщи администратору бота."
 )
+ERROR_CANCEL_OWNER = "Отменить может только автор видео."
+ERROR_CANCEL_NONE = "Сейчас нечего отменять."
+
+CANCEL_CALLBACK_PREFIX = "pwcam:cancel:"
+BONES_CALLBACK_PREFIX = "pwcam:bones:"
+EMPTY_MARKUP = InlineKeyboardMarkup(inline_keyboard=[])
+
+
+@dataclass
+class _Job:
+    id: str
+    owner_id: Optional[int]
+    chat_id: int
+    skeleton: bool
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    status: Optional[Message] = None
+    active: bool = True
+    accepting_progress: bool = False
+    uploading: bool = False
+    stage: str = ""
+    last_edit: float = 0.0
+    started_at: float = field(default_factory=time.monotonic)
+    markup: Optional[InlineKeyboardMarkup] = None
+
+
+def _bones_state(enabled: bool) -> str:
+    if enabled:
+        return "🦴 Рендер костей сейчас: <b>включён</b>."
+    return "🦴 Рендер костей сейчас: <b>выключен</b>."
+
+
+def _cancel_markup(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✖️ Отменить", callback_data=CANCEL_CALLBACK_PREFIX + job_id)]
+        ]
+    )
+
+
+_STAGE_LABELS = {
+    "init": "Обрабатываю видео",
+    "analyze": "Обрабатываю видео",
+    "encode": "Кодирую кружочек",
+}
+
+
+def _render_progress(
+    label: str,
+    pct: int,
+    detail: str,
+    elapsed: float,
+    skeleton_enabled: bool,
+) -> str:
+    pct = max(0, min(100, int(pct)))
+    filled = int(round(pct / 10.0))
+    bar = "▰" * filled + "▱" * (10 - filled)
+    lines = [
+        f"🎬 <b>PWcam</b> · {label}",
+        f"{bar} {pct}%",
+    ]
+    if detail:
+        lines.append(f"<i>{html.escape(detail)}</i>")
+    lines.append(
+        f"⏱ {elapsed:.0f} с · 🦴 кости {'вкл' if skeleton_enabled else 'выкл'}"
+    )
+    return "\n".join(lines)
+
+
+def _render_report(result: ProcessingResult, total_elapsed: float) -> str:
+    lines = ["✅ <b>Готово!</b>"]
+    lines.append(f"🎞 Длительность: <b>{result.duration:.1f} с</b>")
+    lines.append(f"📦 Размер: <b>{result.output_bytes / 1024 / 1024:.2f} МБ</b>")
+    if result.faces_max:
+        lines.append(f"👤 Лиц в кадре: <b>до {result.faces_max}</b> — закрыты квадратами")
+    else:
+        lines.append("👤 Лица не найдены — кружочек без чёрных квадратов")
+    if result.skeleton_requested:
+        if not result.skeleton_ok:
+            lines.append("🦴 Кости: недоступны (модель позы не загрузилась)")
+        elif result.persons_max:
+            lines.append(
+                f"🦴 Кости: <b>до {result.persons_max} чел.</b> · кадров со скелетом: "
+                f"{result.skeleton_frames}/{result.frames}"
+            )
+        else:
+            lines.append("🦴 Кости: человек в кадре не найден")
+    else:
+        lines.append("🦴 Кости: выключены (включить: /bones on)")
+    lines.append(
+        f"🛠 Обработка: <b>{result.elapsed:.1f} с</b> · всего: {total_elapsed:.1f} с"
+    )
+    return "\n".join(lines)
 
 
 def _extract_media(message: Message) -> Optional[tuple[str, Optional[int], str]]:
@@ -109,6 +220,12 @@ def create_router(settings: Settings) -> Router:
     semaphore = asyncio.Semaphore(settings.max_concurrent)
     busy_users: set[int] = set()
     cooldowns: dict[int, float] = {}
+    jobs: dict[str, _Job] = {}
+    active_jobs: dict[int, _Job] = {}
+    skeleton_prefs: dict[int, bool] = {}
+
+    def _bones_enabled(chat_id: int) -> bool:
+        return bool(skeleton_prefs.get(chat_id, settings.skeleton_default))
 
     def _is_addressed_to_bot(message: Message, bot_user) -> bool:
         if message.chat.type == ChatType.PRIVATE:
@@ -120,10 +237,18 @@ def create_router(settings: Settings) -> Router:
         username = (bot_user.username or "").lower()
         return bool(username) and f"@{username}" in text
 
+    async def _edit_status(status: Optional[Message], text: str) -> None:
+        if status is None:
+            return
+        try:
+            await status.edit_text(text, reply_markup=EMPTY_MARKUP)
+        except TelegramAPIError:
+            pass
+
     async def _show_error(message: Message, status: Optional[Message], text: str) -> None:
         if status is not None:
             try:
-                await status.edit_text(text)
+                await status.edit_text(text, reply_markup=EMPTY_MARKUP)
                 return
             except TelegramAPIError:
                 pass
@@ -132,17 +257,146 @@ def create_router(settings: Settings) -> Router:
         except TelegramAPIError:
             log.warning("Не удалось сообщить об ошибке в чат %s", message.chat.id, exc_info=True)
 
+    async def _apply_progress(job: _Job, stage: str, value: float, detail: str) -> None:
+        if not job.active or job.uploading or job.cancel_event.is_set() or job.status is None:
+            return
+        now = time.monotonic()
+        if stage == job.stage and now - job.last_edit < 1.5 and value < 0.999:
+            return
+        job.stage = stage
+        job.last_edit = now
+        label = _STAGE_LABELS.get(stage, "Обрабатываю видео")
+        pct = int(round(max(0.0, min(1.0, value)) * 100))
+        text = _render_progress(label, pct, detail, now - job.started_at, job.skeleton)
+        try:
+            await job.status.edit_text(text, reply_markup=_cancel_markup(job.id))
+        except TelegramAPIError:
+            pass
+
+    async def _request_cancel(job: _Job) -> tuple[bool, str]:
+        if not job.active:
+            return False, "Обработка уже завершена."
+        if job.cancel_event.is_set():
+            return True, "Уже отменяю…"
+        if job.uploading:
+            return False, "Кружочек уже отправляется — отменить нельзя."
+        job.cancel_event.set()
+        await _edit_status(job.status, "🛑 <b>Отменяю…</b>")
+        return True, "Отменяю…"
+
     # ------------------------------------------------------------------ /start
     @router.message(CommandStart())
     async def cmd_start(message: Message) -> None:
-        await message.answer(START_TEXT, link_preview_options=LinkPreviewOptions(is_disabled=True))
+        text = START_TEXT.format(bones=_bones_state(_bones_enabled(message.chat.id)))
+        await message.answer(text, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
     # ------------------------------------------------------------------- /help
     @router.message(Command("help"))
     async def cmd_help(message: Message, bot: Bot) -> None:
         me = await bot.me()
-        text = HELP_TEXT.format(username=me.username or "bot")
-        await message.answer(text, link_preview_options=LinkPreviewOptions(is_disabled=True))
+        text = HELP_TEXT.format(
+            username=me.username or "bot",
+            bones=_bones_state(_bones_enabled(message.chat.id)),
+        )
+        await message.answer(
+            text,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="🦴 Кости: вкл", callback_data=f"{BONES_CALLBACK_PREFIX}on"),
+                        InlineKeyboardButton(text="🦴 Кости: выкл", callback_data=f"{BONES_CALLBACK_PREFIX}off"),
+                    ]
+                ]
+            ),
+        )
+
+    # ------------------------------------------------------------------ /bones
+    @router.message(Command("bones"))
+    async def cmd_bones(message: Message) -> None:
+        parts = (message.text or "").split(maxsplit=1)
+        arg = parts[1].strip().lower() if len(parts) > 1 else ""
+        chat_id = message.chat.id
+        if not arg:
+            await message.reply(
+                f"{_bones_state(_bones_enabled(chat_id))}\n"
+                "Переключить: <code>/bones on</code> или <code>/bones off</code>"
+            )
+            return
+        if arg in ("on", "вкл", "1", "true", "yes", "да"):
+            skeleton_prefs[chat_id] = True
+            await message.reply(
+                "🦴 Рендер костей <b>включён</b>. Пришли видео — нарисую скелет поверх человека."
+            )
+            return
+        if arg in ("off", "выкл", "0", "false", "no", "нет"):
+            skeleton_prefs[chat_id] = False
+            await message.reply("🦴 Рендер костей <b>выключен</b>. Лица по-прежнему закрываю квадратами.")
+            return
+        await message.reply("Не понял команду. Используй: <code>/bones on</code> или <code>/bones off</code>")
+
+    @router.callback_query(F.data.startswith(BONES_CALLBACK_PREFIX))
+    async def handle_bones_callback(callback: CallbackQuery) -> None:
+        data = callback.data or ""
+        action = data[len(BONES_CALLBACK_PREFIX):]
+        if action not in ("on", "off"):
+            await callback.answer()
+            return
+        enabled = action == "on"
+        if isinstance(callback.message, Message):
+            skeleton_prefs[callback.message.chat.id] = enabled
+            try:
+                await callback.message.edit_reply_markup(
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [
+                                InlineKeyboardButton(text="🦴 Кости: вкл", callback_data=f"{BONES_CALLBACK_PREFIX}on"),
+                                InlineKeyboardButton(text="🦴 Кости: выкл", callback_data=f"{BONES_CALLBACK_PREFIX}off"),
+                            ]
+                        ]
+                    )
+                )
+            except TelegramAPIError:
+                pass
+        else:
+            skeleton_prefs[callback.from_user.id] = enabled
+        text = "🦴 Рендер костей включён." if enabled else "🦴 Рендер костей выключен."
+        await callback.answer(text)
+
+    # ----------------------------------------------------------------- /cancel
+    @router.message(Command("cancel"))
+    async def cmd_cancel(message: Message) -> None:
+        user_key = message.from_user.id if message.from_user else message.chat.id
+        job = active_jobs.get(user_key)
+        if job is None or not job.active:
+            other = any(j.active and j.chat_id == message.chat.id for j in jobs.values())
+            await message.reply(ERROR_CANCEL_OWNER if other else ERROR_CANCEL_NONE)
+            return
+        if job.owner_id is not None and message.from_user is not None and message.from_user.id != job.owner_id:
+            await message.reply(ERROR_CANCEL_OWNER)
+            return
+        ok, text = await _request_cancel(job)
+        if ok:
+            await message.reply("🛑 Отменяю обработку…" if not job.uploading else text)
+        else:
+            await message.reply(text)
+
+    # -------------------------------------------------------------- callbacks
+    @router.callback_query(F.data.startswith(CANCEL_CALLBACK_PREFIX))
+    async def handle_cancel_callback(callback: CallbackQuery) -> None:
+        job_id = (callback.data or "")[len(CANCEL_CALLBACK_PREFIX):]
+        job = jobs.get(job_id)
+        if job is None or not job.active:
+            await callback.answer("Обработка уже завершена.", show_alert=False)
+            return
+        if job.owner_id is not None and callback.from_user.id != job.owner_id:
+            await callback.answer(ERROR_CANCEL_OWNER, show_alert=True)
+            return
+        ok, text = await _request_cancel(job)
+        try:
+            await callback.answer(text, show_alert=not ok)
+        except TelegramAPIError:
+            pass
 
     # ------------------------------------------------------- видео / кружочки
     @router.message(F.video | F.video_note | F.animation | F.document)
@@ -182,13 +436,26 @@ def create_router(settings: Settings) -> Router:
 
         busy_users.add(user_key)
         workdir: Optional[Path] = None
-        status: Optional[Message] = None
-        status_state = {"active": False, "message": None, "last_edit": 0.0}
+        job: Optional[_Job] = None
         try:
             workdir = make_workdir(settings.temp_dir)
-            status = await message.reply("⏳ Обрабатываю видео: ищу лица и собираю кружочек…")
-            status_state["message"] = status
-            status_state["active"] = True
+            bones = _bones_enabled(message.chat.id)
+            job_id = secrets.token_hex(5)
+            job = _Job(
+                id=job_id,
+                owner_id=message.from_user.id if message.from_user else None,
+                chat_id=message.chat.id,
+                skeleton=bones,
+            )
+            initial = _render_progress(
+                "Обрабатываю видео", 0, "Скачиваю видео из Telegram", 0.0, bones
+            )
+            status = await message.reply(initial, reply_markup=_cancel_markup(job_id))
+            job.status = status
+            job.stage = "init"
+            job.last_edit = time.monotonic()
+            jobs[job_id] = job
+            active_jobs[user_key] = job
 
             try:
                 await bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_VIDEO_NOTE)
@@ -201,42 +468,56 @@ def create_router(settings: Settings) -> Router:
                 await bot.download(file_id, destination=src, timeout=180)
             except TelegramAPIError as exc:
                 log.warning("Не удалось скачать файл: %s", exc)
-                await _show_error(message, status, "⚠️ Не удалось скачать видео из Telegram. Попробуй отправить ещё раз.")
+                job.active = False
+                await _show_error(
+                    message, status, "⚠️ Не удалось скачать видео из Telegram. Попробуй отправить ещё раз."
+                )
+                return
+
+            if job.cancel_event.is_set():
+                job.active = False
+                log.info("Обработка отменена пользователем %s до старта", user_key)
+                await _edit_status(status, "❌ <b>Обработка отменена.</b> Временные файлы удалены.")
                 return
 
             loop = asyncio.get_running_loop()
+            last_emit = {"t": 0.0, "stage": ""}
 
-            async def _progress(value: float) -> None:
-                if not status_state["active"] or status_state["message"] is None:
+            def progress_cb(stage: str, value: float, detail: str = "") -> None:
+                now_emit = time.monotonic()
+                if (
+                    stage == last_emit["stage"]
+                    and now_emit - last_emit["t"] < 0.8
+                    and value < 0.999
+                ):
                     return
-                now_edit = time.monotonic()
-                if now_edit - status_state["last_edit"] < 2.5 and value < 0.99:
-                    return
-                status_state["last_edit"] = now_edit
+                last_emit["t"] = now_emit
+                last_emit["stage"] = stage
                 try:
-                    await status_state["message"].edit_text(
-                        f"⏳ Обрабатываю видео… {int(round(value * 100))}%"
-                    )
-                except TelegramAPIError:
-                    pass
-
-            def progress_cb(value: float) -> None:
-                try:
-                    asyncio.run_coroutine_threadsafe(_progress(value), loop)
+                    asyncio.run_coroutine_threadsafe(_apply_progress(job, stage, value, detail), loop)
                 except RuntimeError:
                     pass  # цикл уже закрывается
 
             try:
                 async with semaphore:
-                    duration = await asyncio.to_thread(
+                    result: ProcessingResult = await asyncio.to_thread(
                         process_video,
                         src,
                         dst,
                         workdir,
                         model_path=settings.model_path,
+                        pose_model_path=settings.pose_model_path,
+                        with_skeleton=bones,
                         progress=progress_cb,
+                        cancel=job.cancel_event,
                     )
+            except ProcessingCancelled:
+                job.active = False
+                log.info("Обработка отменена пользователем %s", user_key)
+                await _edit_status(status, "❌ <b>Обработка отменена.</b> Временные файлы удалены.")
+                return
             except ProcessingError as exc:
+                job.active = False
                 if "ffmpeg" in str(exc):
                     log.error("Проблема с ffmpeg: %s", exc)
                     await _show_error(message, status, ERROR_NO_FFMPEG)
@@ -244,7 +525,15 @@ def create_router(settings: Settings) -> Router:
                     await _show_error(message, status, f"⚠️ {exc}")
                 return
 
-            status_state["active"] = False
+            if job.cancel_event.is_set():
+                job.active = False
+                await _edit_status(
+                    status, "❌ <b>Обработка отменена.</b> Временные файлы удалены."
+                )
+                return
+
+            job.active = False
+            job.uploading = True
             try:
                 await bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_VIDEO_NOTE)
             except TelegramAPIError:
@@ -258,31 +547,50 @@ def create_router(settings: Settings) -> Router:
             sent = await bot.send_video_note(
                 chat_id=message.chat.id,
                 video_note=FSInputFile(dst, filename="pwcam.mp4"),
-                duration=max(1, int(round(duration))),
+                duration=max(1, int(round(result.duration))),
                 length=OUTPUT_SIZE,
                 **kwargs,
             )
-            log.info("Кружок отправлен в чат %s (%.1f сек)", message.chat.id, duration)
+            job.uploading = False
+            log.info("Кружок отправлен в чат %s (%.1f сек)", message.chat.id, result.duration)
 
-            status_state["active"] = False
             if status is not None:
                 try:
                     await bot.delete_message(chat_id=status.chat.id, message_id=status.message_id)
                 except TelegramAPIError:
                     pass
-            status_state["message"] = None
-            _ = sent
+            job.status = None
+
+            total_elapsed = time.monotonic() - job.started_at
+            report_text = _render_report(result, total_elapsed)
+            report_kwargs: dict = {
+                "link_preview_options": LinkPreviewOptions(is_disabled=True),
+                "reply_parameters": ReplyParameters(
+                    message_id=sent.message_id, allow_sending_without_reply=True
+                ),
+            }
+            if message.message_thread_id is not None:
+                report_kwargs["message_thread_id"] = message.message_thread_id
+            try:
+                await bot.send_message(message.chat.id, report_text, **report_kwargs)
+            except TelegramAPIError:
+                log.warning("Не удалось отправить отчёт в чат %s", message.chat.id, exc_info=True)
 
         except Exception:  # noqa: BLE001
             log.exception("Ошибка при обработке видео")
-            status_state["active"] = False
+            if job is not None:
+                job.active = False
             await _show_error(
                 message,
-                status,
+                job.status if job is not None else None,
                 "⚠️ Что-то пошло не так при обработке видео. Попробуй отправить его ещё раз.",
             )
         finally:
-            status_state["active"] = False
+            if job is not None:
+                job.active = False
+                job.uploading = False
+                jobs.pop(job.id, None)
+                active_jobs.pop(user_key, None)
             busy_users.discard(user_key)
             cooldowns[user_key] = time.monotonic()
             if workdir is not None:

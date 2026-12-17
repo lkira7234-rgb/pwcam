@@ -31,7 +31,7 @@ from aiogram.types import Update
 
 from .bot import create_router
 from .config import load_settings
-from .processing import cleanup_stale_dirs, ensure_model
+from .processing import cleanup_stale_dirs, ensure_model, ensure_pose_model
 
 log = logging.getLogger(__name__)
 
@@ -125,6 +125,11 @@ async def main() -> None:
         log.info("Удалено старых временных папок: %d", removed)
     if ensure_model(settings.model_path) is None:
         log.warning("Модель YuNet недоступна — используется Haar (если есть в OpenCV)")
+    pose_model = ensure_pose_model(settings.pose_model_path)
+    if pose_model is None:
+        log.warning("Модель позы YOLOv8n-pose недоступна — рендер костей будет отключён")
+    else:
+        log.info("Модель позы: %s", pose_model)
 
     bot = Bot(token=settings.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()

@@ -17,8 +17,8 @@ RUN pip install -r requirements.txt
 
 COPY . .
 
-# Модель YuNet уже лежит в models/; если её нет — пробуем скачать на этапе сборки.
-RUN python -c "from pwcam.processing import DEFAULT_MODEL_PATH, ensure_model; ensure_model(DEFAULT_MODEL_PATH)"
+# Модели YuNet и YOLOv8n-pose уже лежат в models/; если чего-то нет — пробуем скачать на этапе сборки.
+RUN python -c "from pwcam.processing import DEFAULT_MODEL_PATH, DEFAULT_POSE_MODEL_PATH, ensure_model, ensure_pose_model; ensure_model(DEFAULT_MODEL_PATH); ensure_pose_model(DEFAULT_POSE_MODEL_PATH)"
 
 ENV PORT=8080
 EXPOSE 8080

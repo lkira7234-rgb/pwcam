@@ -32,7 +32,7 @@ def main() -> int:
         print(f"aiogram: НЕ УСТАНОВЛЕН ({exc})")
         ok = False
 
-    from pwcam.processing import _find_binary, DEFAULT_MODEL_PATH
+    from pwcam.processing import DEFAULT_MODEL_PATH, DEFAULT_POSE_MODEL_PATH, _find_binary
 
     for name in ("ffmpeg", "ffprobe"):
         try:
@@ -45,6 +45,15 @@ def main() -> int:
         print(f"Модель YuNet: {DEFAULT_MODEL_PATH} ({DEFAULT_MODEL_PATH.stat().st_size // 1024} КБ)")
     else:
         print("Модель YuNet: не скачана — используется Haar-каскад (работает, но менее точно).")
+        print("  Скачать: python tools/download_models.py")
+
+    if DEFAULT_POSE_MODEL_PATH.is_file():
+        print(
+            f"Модель позы: {DEFAULT_POSE_MODEL_PATH} "
+            f"({DEFAULT_POSE_MODEL_PATH.stat().st_size // 1024} КБ)"
+        )
+    else:
+        print("Модель позы YOLOv8n-pose: не скачана — рендер костей недоступен.")
         print("  Скачать: python tools/download_models.py")
 
     env_file = Path(__file__).resolve().parent.parent / ".env"
