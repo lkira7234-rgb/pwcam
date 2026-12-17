@@ -49,7 +49,7 @@ async def _set_webhook(bot: Bot, url: str, secret: str, allowed_updates: list[st
             await bot.set_webhook(
                 url=url,
                 secret_token=secret,
-                drop_pending_updates=True,
+                drop_pending_updates=False,
                 allowed_updates=allowed_updates,
                 max_connections=10,
             )
@@ -140,7 +140,7 @@ async def main() -> None:
     port = int(os.environ.get("PORT", "8080"))
 
     if base_url:
-        await _set_webhook(bot, base_url + WEBHOOK_PATH, secret, allowed_updates)
+        log.info("Webhook будет установлен на %s%s", base_url, WEBHOOK_PATH)
     else:
         log.warning(
             "RENDER_EXTERNAL_URL/PWCAM_PUBLIC_URL не задан — webhook не установлен. "
@@ -153,6 +153,11 @@ async def main() -> None:
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
     log.info("PWcam слушает 0.0.0.0:%d (health: /, webhook: %s)", port, WEBHOOK_PATH)
+
+    # Сначала поднимаем HTTP-сервер, потом регистрируем webhook: так обновления,
+    # которые разбудят заснувший инстанс Render, не потеряются.
+    if base_url:
+        await _set_webhook(bot, base_url + WEBHOOK_PATH, secret, allowed_updates)
 
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
